@@ -1,9 +1,9 @@
 import os
 import re
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 import requests
 import yt_dlp
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request, stream_with_context
 from flask_cors import CORS
 
 app = Flask(__name__)
@@ -29,6 +29,7 @@ BROWSER_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Mobile Safari/537.36"
     ),
+    "Accept": "*/*",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
@@ -54,8 +55,13 @@ def extract_page_title(html_text: str) -> str | None:
     return title[:120] if title else None
 
 
+def sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/*?:"<>|]+', "_", (name or "video")).strip()
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    return (cleaned[:80] or "media_file") + ".mp4"
+
+
 def find_media_url_in_html(html_text: str, base_url: str) -> str | None:
-    # og:video বা <video src="..."> বা সরাসরি .mp4 লিংক খোঁজার প্রাথমিক চেষ্টা
     patterns = [
         r'<meta[^>]+property=["\']og:video(?::url)?["\'][^>]+content=["\']([^"\']+)["\']',
         r'<video[^>]+src=["\']([^"\']+)["\']',
@@ -87,11 +93,11 @@ def try_external_providers(target_url: str, attempts: list[str]) -> str | None:
                 if found:
                     attempts.append(f"{host}: সরাসরি মিডিয়া লিংক পাওয়া গেছে")
                     return found
-                attempts.append(f"{host}: পেজ সাড়া দিয়েছে কিন্তু সরাসরি ভিডিও লিংক মেলেনি (JS/Token প্রয়োজন হতে পারে)")
+                attempts.append(f"{host}: সরাসরি ভিডিও লিংক মেলেনি")
             else:
-                attempts.append(f"{host}: HTTP {resp.status_code} রেসপন্স")
+                attempts.append(f"{host}: HTTP {resp.status_code}")
         except requests.RequestException as exc:
-            attempts.append(f"{host}: সংযোগ ব্যর্থ ({str(exc)[:60]})")
+            attempts.append(f"{host}: সংযোগ ব্যর্থ ({str(exc)[:50]})")
     return None
 
 
@@ -116,13 +122,19 @@ def try_yt_dlp(target_url: str, attempts: list[str]) -> tuple[str | None, str | 
                             direct_url = fmt["url"]
                             break
             if direct_url and is_valid_url(direct_url):
-                attempts.append("yt-dlp: সরাসরি ভিডিও স্ট্রিম/ডাউনলোড লিংক তৈরি হয়েছে")
+                attempts.append("yt-dlp: সরাসরি ভিডিও স্ট্রিম লিংক পাওয়া গেছে")
                 return direct_url, title
-            attempts.append("yt-dlp: তথ্য পাওয়া গেছে কিন্তু সরাসরি ডাউনলোড লিংক পাওয়া যায়নি")
+            attempts.append("yt-dlp: স্ট্রিম লিংক পাওয়া যায়নি")
             return None, title
     except Exception as exc:
-        attempts.append(f"yt-dlp: এক্সট্র্যাক্ট করা যায়নি ({str(exc)[:90]})")
+        attempts.append(f"yt-dlp ব্যর্থ ({str(exc)[:80]})")
         return None, None
+
+
+def build_proxy_download_url(media_url: str, title: str | None) -> str:
+    base_public = (os.environ.get("PUBLIC_BASE_URL") or request.host_url).rstrip("/")
+    safe_name = sanitize_filename(title or "video")
+    return f"{base_public}/api/stream?url={quote(media_url, safe='')}&filename={quote(safe_name)}"
 
 
 @app.get("/")
@@ -139,6 +151,52 @@ def health():
     return jsonify({"ok": True, "status": "healthy"})
 
 
+@app.get("/api/stream")
+def stream_media():
+    media_url = (request.args.get("url") or "").strip()
+    filename = sanitize_filename(request.args.get("filename") or "media")
+
+    if not is_valid_url(media_url):
+        return jsonify({"ok": False, "error": "অবৈধ মিডিয়া URL"}), 400
+
+    parsed = urlparse(media_url)
+    referer = "https://www.tiktok.com/" if "tiktok" in parsed.netloc.lower() else f"{parsed.scheme}://{parsed.netloc}/"
+    headers = {
+        **BROWSER_HEADERS,
+        "Referer": referer,
+    }
+
+    try:
+        upstream = requests.get(media_url, headers=headers, stream=True, timeout=25)
+        if upstream.status_code != 200:
+            return jsonify({
+                "ok": False,
+                "error": f"আপস্ট্রিম সার্ভার HTTP {upstream.status_code} দিয়েছে"
+            }), 502
+
+        content_type = upstream.headers.get("Content-Type") or "video/mp4"
+
+        def generate():
+            try:
+                for chunk in upstream.iter_content(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+            finally:
+                upstream.close()
+
+        resp_headers = {
+            "Content-Type": content_type,
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        }
+        content_length = upstream.headers.get("Content-Length")
+        if content_length:
+            resp_headers["Content-Length"] = content_length
+
+        return Response(stream_with_context(generate()), status=200, headers=resp_headers)
+    except requests.RequestException as exc:
+        return jsonify({"ok": False, "error": f"স্ট্রিম ত্রুটি: {str(exc)[:120]}"}), 502
+
+
 @app.post("/api/resolve")
 def resolve_media():
     data = request.get_json(silent=True) or {}
@@ -152,7 +210,6 @@ def resolve_media():
 
     attempts: list[str] = []
 
-    # ১. সরাসরি ফাইল হলে
     if is_direct_media_url(target_url):
         filename = target_url.split("?")[0].split("#")[0].split("/")[-1] or "media_file"
         return jsonify({
@@ -166,7 +223,6 @@ def resolve_media():
             "message": "ডিরেক্ট ডাউনলোড লিংক প্রস্তুত।"
         })
 
-    # ২. দেওয়া ওয়েবসাইটগুলো সার্ভার থেকে চেক করা
     provider_url = try_external_providers(target_url, attempts)
     if provider_url:
         return jsonify({
@@ -175,26 +231,25 @@ def resolve_media():
             "methodUsed": "external_provider",
             "title": "Resolved Video",
             "inputUrl": target_url,
-            "downloadUrl": provider_url,
+            "downloadUrl": build_proxy_download_url(provider_url, "Resolved_Video"),
             "attempts": attempts,
-            "message": "এক্সটার্নাল সাইট থেকে ডাউনলোড লিংক পাওয়া গেছে।"
+            "message": "এক্সটার্নাল সাইট থেকে প্রক্সি ডাউনলোড লিংক তৈরি হয়েছে।"
         })
 
-    # ৩. ব্যাকএন্ড কোডের yt-dlp fallback
     yt_url, yt_title = try_yt_dlp(target_url, attempts)
     if yt_url:
+        title_text = yt_title or "Resolved Video"
         return jsonify({
             "ok": True,
             "type": "video",
             "methodUsed": "yt_dlp",
-            "title": yt_title or "Resolved Video",
+            "title": title_text,
             "inputUrl": target_url,
-            "downloadUrl": yt_url,
+            "downloadUrl": build_proxy_download_url(yt_url, title_text),
             "attempts": attempts,
-            "message": "কোডের yt-dlp ইঞ্জিন দিয়ে ডাউনলোড লিংক তৈরি হয়েছে।"
+            "message": "ব্যাকএন্ড প্রক্সির মাধ্যমে ডাউনলোড লিংক তৈরি হয়েছে।"
         })
 
-    # ৪. কোনো ডাউনলোড লিংক না মিললে পেজের তথ্য ও বিস্তারিত কারণ ফেরত দেওয়া
     page_title = yt_title
     try:
         resp = requests.get(target_url, headers=BROWSER_HEADERS, timeout=8, allow_redirects=True)
@@ -211,7 +266,7 @@ def resolve_media():
         "inputUrl": target_url,
         "downloadUrl": None,
         "attempts": attempts,
-        "message": "এক্সটার্নাল সাইট ও yt-dlp—কোনোটি থেকেই সরাসরি ডাউনলোড লিংক পাওয়া যায়নি (সাইটগুলো সুরক্ষিত/ব্লকড হতে পারে)।"
+        "message": "সরাসরি ডাউনলোড লিংক পাওয়া যায়নি।"
     })
 
 
