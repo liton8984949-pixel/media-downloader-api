@@ -1,5 +1,6 @@
 import os
 import re
+import tempfile
 import time
 import uuid
 from urllib.parse import urljoin, urlparse
@@ -37,7 +38,6 @@ BROWSER_HEADERS = {
 
 ALLOWED_FORWARD_HEADERS = {"user-agent", "referer", "cookie", "range"}
 
-# মেমোরিতে সাময়িক স্ট্রিম তথ্য সংরক্ষণ (সর্বোচ্চ ২০০টি এন্ট্রি, ৩০ মিনিট মেয়াদ)
 STREAM_STORE: dict[str, dict] = {}
 STREAM_TTL_SECONDS = 1800
 MAX_STORE_ITEMS = 200
@@ -54,7 +54,12 @@ def cleanup_store():
             STREAM_STORE.pop(k, None)
 
 
-def save_stream_entry(media_url: str, title: str | None, source_url: str | None, extra_headers: dict | None) -> str:
+def save_stream_entry(
+    media_url: str,
+    title: str | None,
+    source_url: str | None,
+    extra_headers: dict | None,
+) -> str:
     cleanup_store()
     sid = uuid.uuid4().hex[:16]
     clean_hdrs = {}
@@ -99,7 +104,19 @@ def extract_page_title(html_text: str) -> str | None:
 def sanitize_filename(name: str) -> str:
     cleaned = re.sub(r'[\r\n\\/*?:"<>|]+', "_", (name or "video")).strip()
     cleaned = re.sub(r"\s+", "_", cleaned)
-    return (cleaned[:80] or "media_file") + ".mp4"
+    return (cleaned[:70] or "media_file") + ".mp4"
+
+
+def cleanup_dir(tmp_dir: str):
+    try:
+        if os.path.exists(tmp_dir):
+            for fn in os.listdir(tmp_dir):
+                fp = os.path.join(tmp_dir, fn)
+                if os.path.isfile(fp):
+                    os.remove(fp)
+            os.rmdir(tmp_dir)
+    except Exception:
+        pass
 
 
 def find_media_url_in_html(html_text: str, base_url: str) -> str | None:
@@ -142,14 +159,29 @@ def try_external_providers(target_url: str, attempts: list[str]) -> str | None:
     return None
 
 
+def build_ydl_opts(base_opts: dict, target_url: str) -> dict:
+    opts = dict(base_opts)
+    host = urlparse(target_url).netloc.lower()
+    if "youtube.com" in host or "youtu.be" in host:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android_vr", "android", "web"],
+            }
+        }
+    return opts
+
+
 def try_yt_dlp(target_url: str, attempts: list[str]) -> tuple[str | None, str | None, dict | None]:
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "format": "best[ext=mp4]/best",
-        "noplaylist": True,
-    }
+    ydl_opts = build_ydl_opts(
+        {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "format": "best[ext=mp4]/best",
+            "noplaylist": True,
+        },
+        target_url,
+    )
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(target_url, download=False)
@@ -175,14 +207,64 @@ def try_yt_dlp(target_url: str, attempts: list[str]) -> tuple[str | None, str | 
                 hdrs = info["http_headers"]
 
             if direct_url and is_valid_url(direct_url):
-                attempts.append("yt-dlp: সরাসরি ভিডিও স্ট্রিম লিংক পাওয়া গেছে")
+                attempts.append("yt-dlp: স্ট্রিম তথ্য প্রস্তুত")
                 return direct_url, title, hdrs
 
             attempts.append("yt-dlp: স্ট্রিম লিংক পাওয়া যায়নি")
             return None, title, None
     except Exception as exc:
-        attempts.append(f"yt-dlp ব্যর্থ ({str(exc)[:80]})")
+        attempts.append(f"yt-dlp ব্যর্থ ({str(exc)[:90]})")
         return None, None, None
+
+
+def stream_via_yt_dlp_file(source_url: str, filename: str):
+    tmp_dir = tempfile.mkdtemp(prefix="dl_")
+    out_template = os.path.join(tmp_dir, "video.%(ext)s")
+    ydl_opts = build_ydl_opts(
+        {
+            "quiet": True,
+            "no_warnings": True,
+            "outtmpl": out_template,
+            "format": "best[ext=mp4]/best",
+            "noplaylist": True,
+            "max_filesize": 95 * 1024 * 1024,
+        },
+        source_url,
+    )
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([source_url])
+
+        files = [f for f in os.listdir(tmp_dir) if os.path.isfile(os.path.join(tmp_dir, f))]
+        if not files:
+            cleanup_dir(tmp_dir)
+            return jsonify({"ok": False, "error": "yt-dlp সার্ভার থেকে ফাইল নামাতে পারেনি"}), 502
+
+        file_path = os.path.join(tmp_dir, files[0])
+        file_size = os.path.getsize(file_path)
+
+        def generate():
+            try:
+                with open(file_path, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                cleanup_dir(tmp_dir)
+
+        resp_headers = {
+            "Content-Type": "video/mp4",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        }
+        if file_size > 0:
+            resp_headers["Content-Length"] = str(file_size)
+
+        return Response(stream_with_context(generate()), status=200, headers=resp_headers)
+    except Exception as exc:
+        cleanup_dir(tmp_dir)
+        return jsonify({"ok": False, "error": f"yt-dlp ডাউনলোড ব্যর্থ: {str(exc)[:140]}"}), 502
 
 
 def build_proxy_download_url(
@@ -223,11 +305,9 @@ def stream_media():
         }), 404
 
     media_url = entry["media_url"]
+    source_url = entry.get("source_url") or ""
     filename = entry["title"]
     yt_headers = entry.get("headers") or {}
-
-    if not is_valid_url(media_url):
-        return jsonify({"ok": False, "error": "অবৈধ মিডিয়া URL"}), 400
 
     parsed = urlparse(media_url)
     default_referer = (
@@ -243,7 +323,7 @@ def stream_media():
 
     upstream = None
     try:
-        upstream = requests.get(media_url, headers=headers, stream=True, timeout=30)
+        upstream = requests.get(media_url, headers=headers, stream=True, timeout=25)
         if upstream.status_code in (200, 206):
             content_type = upstream.headers.get("Content-Type") or "video/mp4"
 
@@ -273,18 +353,25 @@ def stream_media():
             upstream.close()
         except Exception:
             pass
+
+        # CDN সরাসরি 403 দিলে সার্ভারের ভেতরে yt-dlp দিয়ে নামিয়ে স্ট্রিম করার চেষ্টা
+        if is_valid_url(source_url):
+            return stream_via_yt_dlp_file(source_url, filename)
+
         return jsonify({
             "ok": False,
-            "error": f"মিডিয়া CDN HTTP {code} দিয়েছে (CDN ব্লক/IP সীমাবদ্ধতার কারণে সরাসরি স্ট্রিম আটকে গেছে)"
+            "error": f"মিডিয়া CDN HTTP {code} দিয়েছে এবং সোর্স URL অনুপস্থিত।"
         }), 502
 
-    except requests.RequestException as exc:
+    except requests.RequestException:
         if upstream is not None:
             try:
                 upstream.close()
             except Exception:
                 pass
-        return jsonify({"ok": False, "error": f"স্ট্রিম সংযোগ ব্যর্থ: {str(exc)[:130]}"}), 502
+        if is_valid_url(source_url):
+            return stream_via_yt_dlp_file(source_url, filename)
+        return jsonify({"ok": False, "error": "স্ট্রিম সংযোগ ব্যর্থ হয়েছে।"}), 502
 
 
 @app.post("/api/resolve")
@@ -356,7 +443,7 @@ def resolve_media():
         "inputUrl": target_url,
         "downloadUrl": None,
         "attempts": attempts,
-        "message": "সরাসরি ডাউনলোড লিংক পাওয়া যায়নি।",
+        "message": "সরাসরি ডাউনলোড লিংক পাওয়া যায়নি (প্ল্যাটফর্মের bot/auth সীমাবদ্ধতা থাকতে পারে)।",
     })
 
 
