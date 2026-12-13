@@ -1,9 +1,8 @@
-import base64
-import json
 import os
 import re
-import tempfile
-from urllib.parse import quote, urljoin, urlparse
+import time
+import uuid
+from urllib.parse import urljoin, urlparse
 import requests
 import yt_dlp
 from flask import Flask, Response, jsonify, request, stream_with_context
@@ -38,6 +37,43 @@ BROWSER_HEADERS = {
 
 ALLOWED_FORWARD_HEADERS = {"user-agent", "referer", "cookie", "range"}
 
+# মেমোরিতে সাময়িক স্ট্রিম তথ্য সংরক্ষণ (সর্বোচ্চ ২০০টি এন্ট্রি, ৩০ মিনিট মেয়াদ)
+STREAM_STORE: dict[str, dict] = {}
+STREAM_TTL_SECONDS = 1800
+MAX_STORE_ITEMS = 200
+
+
+def cleanup_store():
+    now = time.time()
+    expired = [k for k, v in STREAM_STORE.items() if now - v.get("created_at", 0) > STREAM_TTL_SECONDS]
+    for k in expired:
+        STREAM_STORE.pop(k, None)
+    if len(STREAM_STORE) > MAX_STORE_ITEMS:
+        oldest = sorted(STREAM_STORE.items(), key=lambda item: item[1].get("created_at", 0))
+        for k, _ in oldest[: len(STREAM_STORE) - MAX_STORE_ITEMS]:
+            STREAM_STORE.pop(k, None)
+
+
+def save_stream_entry(media_url: str, title: str | None, source_url: str | None, extra_headers: dict | None) -> str:
+    cleanup_store()
+    sid = uuid.uuid4().hex[:16]
+    clean_hdrs = {}
+    if isinstance(extra_headers, dict):
+        for k, v in extra_headers.items():
+            if k and v is not None and str(k).lower() in ALLOWED_FORWARD_HEADERS:
+                val = re.sub(r"[\r\n]+", "", str(v)).strip()
+                if val and len(val) <= 1500:
+                    clean_hdrs[str(k)] = val
+
+    STREAM_STORE[sid] = {
+        "media_url": media_url,
+        "title": sanitize_filename(title or "video"),
+        "source_url": source_url or "",
+        "headers": clean_hdrs,
+        "created_at": time.time(),
+    }
+    return sid
+
 
 def is_valid_url(url: str) -> bool:
     try:
@@ -64,47 +100,6 @@ def sanitize_filename(name: str) -> str:
     cleaned = re.sub(r'[\r\n\\/*?:"<>|]+', "_", (name or "video")).strip()
     cleaned = re.sub(r"\s+", "_", cleaned)
     return (cleaned[:80] or "media_file") + ".mp4"
-
-
-def clean_header_value(val: str) -> str:
-    return re.sub(r"[\r\n]+", "", str(val)).strip()
-
-
-def encode_headers_b64(hdrs: dict | None) -> str:
-    if not hdrs or not isinstance(hdrs, dict):
-        return ""
-    filtered = {}
-    for k, v in hdrs.items():
-        if not k or v is None:
-            continue
-        lk = str(k).lower()
-        if lk in ALLOWED_FORWARD_HEADERS:
-            sv = clean_header_value(v)
-            if sv and len(sv) <= 1500:
-                filtered[str(k)] = sv
-    if not filtered:
-        return ""
-    raw = json.dumps(filtered, separators=(",", ":")).encode("utf-8")
-    if len(raw) > 2500:
-        return ""
-    return base64.urlsafe_b64encode(raw).decode("ascii")
-
-
-def decode_headers_b64(encoded: str | None) -> dict:
-    if not encoded:
-        return {}
-    try:
-        raw = base64.urlsafe_b64decode(encoded.encode("ascii"))
-        parsed = json.loads(raw.decode("utf-8"))
-        if isinstance(parsed, dict):
-            out = {}
-            for k, v in parsed.items():
-                if k and v is not None and str(k).lower() in ALLOWED_FORWARD_HEADERS:
-                    out[str(k)] = clean_header_value(v)
-            return out
-    except Exception:
-        pass
-    return {}
 
 
 def find_media_url_in_html(html_text: str, base_url: str) -> str | None:
@@ -197,72 +192,8 @@ def build_proxy_download_url(
     extra_headers: dict | None = None,
 ) -> str:
     base_public = (os.environ.get("PUBLIC_BASE_URL") or request.host_url).rstrip("/")
-    safe_name = sanitize_filename(title or "video")
-    q = f"url={quote(media_url, safe='')}&filename={quote(safe_name)}"
-    if source_url and is_valid_url(source_url):
-        q += f"&source={quote(source_url, safe='')}"
-    hdr_b64 = encode_headers_b64(extra_headers)
-    if hdr_b64:
-        q += f"&hdr={quote(hdr_b64, safe='')}"
-    return f"{base_public}/api/stream?{q}"
-
-
-def cleanup_dir(tmp_dir: str):
-    try:
-        if os.path.exists(tmp_dir):
-            for fn in os.listdir(tmp_dir):
-                fp = os.path.join(tmp_dir, fn)
-                if os.path.isfile(fp):
-                    os.remove(fp)
-            os.rmdir(tmp_dir)
-    except Exception:
-        pass
-
-
-def download_via_yt_dlp_stream(source_url: str, filename: str):
-    tmp_dir = tempfile.mkdtemp(prefix="dl_")
-    out_template = os.path.join(tmp_dir, "video.%(ext)s")
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "outtmpl": out_template,
-        "format": "best[ext=mp4]/best",
-        "noplaylist": True,
-    }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([source_url])
-
-        files = [f for f in os.listdir(tmp_dir) if os.path.isfile(os.path.join(tmp_dir, f))]
-        if not files:
-            cleanup_dir(tmp_dir)
-            return jsonify({"ok": False, "error": "yt-dlp ফাইল ডাউনলোড করতে পারেনি"}), 502
-
-        file_path = os.path.join(tmp_dir, files[0])
-        file_size = os.path.getsize(file_path)
-
-        def generate():
-            try:
-                with open(file_path, "rb") as f:
-                    while True:
-                        chunk = f.read(65536)
-                        if not chunk:
-                            break
-                        yield chunk
-            finally:
-                cleanup_dir(tmp_dir)
-
-        resp_headers = {
-            "Content-Type": "video/mp4",
-            "Content-Disposition": f'attachment; filename="{filename}"',
-        }
-        if file_size > 0:
-            resp_headers["Content-Length"] = str(file_size)
-
-        return Response(stream_with_context(generate()), status=200, headers=resp_headers)
-    except Exception as exc:
-        cleanup_dir(tmp_dir)
-        return jsonify({"ok": False, "error": f"yt-dlp স্ট্রিম ব্যর্থ: {str(exc)[:140]}"}), 502
+    sid = save_stream_entry(media_url, title, source_url, extra_headers)
+    return f"{base_public}/api/stream?sid={sid}"
 
 
 @app.get("/")
@@ -281,80 +212,79 @@ def health():
 
 @app.get("/api/stream")
 def stream_media():
+    cleanup_store()
+    sid = (request.args.get("sid") or "").strip()
+    entry = STREAM_STORE.get(sid)
+
+    if not entry:
+        return jsonify({
+            "ok": False,
+            "error": "স্ট্রিম সেশন পাওয়া যায়নি বা মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার Resolve & Save করুন।"
+        }), 404
+
+    media_url = entry["media_url"]
+    filename = entry["title"]
+    yt_headers = entry.get("headers") or {}
+
+    if not is_valid_url(media_url):
+        return jsonify({"ok": False, "error": "অবৈধ মিডিয়া URL"}), 400
+
+    parsed = urlparse(media_url)
+    default_referer = (
+        "https://www.tiktok.com/"
+        if "tiktok" in parsed.netloc.lower()
+        else f"{parsed.scheme}://{parsed.netloc}/"
+    )
+    headers = {
+        **BROWSER_HEADERS,
+        "Referer": default_referer,
+        **yt_headers,
+    }
+
+    upstream = None
     try:
-        media_url = (request.args.get("url") or "").strip()
-        source_url = (request.args.get("source") or "").strip()
-        filename = sanitize_filename(request.args.get("filename") or "media")
-        yt_headers = decode_headers_b64(request.args.get("hdr"))
+        upstream = requests.get(media_url, headers=headers, stream=True, timeout=30)
+        if upstream.status_code in (200, 206):
+            content_type = upstream.headers.get("Content-Type") or "video/mp4"
 
-        if not is_valid_url(media_url):
-            return jsonify({"ok": False, "error": "অবৈধ মিডিয়া URL"}), 400
-
-        parsed = urlparse(media_url)
-        default_referer = (
-            "https://www.tiktok.com/"
-            if "tiktok" in parsed.netloc.lower()
-            else f"{parsed.scheme}://{parsed.netloc}/"
-        )
-        headers = {
-            **BROWSER_HEADERS,
-            "Referer": default_referer,
-            **yt_headers,
-        }
-
-        upstream = None
-        try:
-            upstream = requests.get(media_url, headers=headers, stream=True, timeout=25)
-            if upstream.status_code == 200:
-                content_type = upstream.headers.get("Content-Type") or "video/mp4"
-
-                def generate():
+            def generate():
+                try:
+                    for chunk in upstream.iter_content(chunk_size=65536):
+                        if chunk:
+                            yield chunk
+                finally:
                     try:
-                        for chunk in upstream.iter_content(chunk_size=65536):
-                            if chunk:
-                                yield chunk
-                    finally:
-                        try:
-                            upstream.close()
-                        except Exception:
-                            pass
+                        upstream.close()
+                    except Exception:
+                        pass
 
-                resp_headers = {
-                    "Content-Type": content_type,
-                    "Content-Disposition": f'attachment; filename="{filename}"',
-                }
-                content_length = upstream.headers.get("Content-Length")
-                if content_length and content_length.isdigit():
-                    resp_headers["Content-Length"] = content_length
+            resp_headers = {
+                "Content-Type": content_type,
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            }
+            content_length = upstream.headers.get("Content-Length")
+            if content_length and content_length.isdigit():
+                resp_headers["Content-Length"] = content_length
 
-                return Response(stream_with_context(generate()), status=200, headers=resp_headers)
+            return Response(stream_with_context(generate()), status=200, headers=resp_headers)
 
-            status_code = upstream.status_code
+        code = upstream.status_code
+        try:
+            upstream.close()
+        except Exception:
+            pass
+        return jsonify({
+            "ok": False,
+            "error": f"মিডিয়া CDN HTTP {code} দিয়েছে (CDN ব্লক/IP সীমাবদ্ধতার কারণে সরাসরি স্ট্রিম আটকে গেছে)"
+        }), 502
+
+    except requests.RequestException as exc:
+        if upstream is not None:
             try:
                 upstream.close()
             except Exception:
                 pass
-
-            if is_valid_url(source_url):
-                return download_via_yt_dlp_stream(source_url, filename)
-
-            return jsonify({
-                "ok": False,
-                "error": f"আপস্ট্রিম সার্ভার HTTP {status_code} দিয়েছে",
-            }), 502
-
-        except requests.RequestException as exc:
-            if upstream is not None:
-                try:
-                    upstream.close()
-                except Exception:
-                    pass
-            if is_valid_url(source_url):
-                return download_via_yt_dlp_stream(source_url, filename)
-            return jsonify({"ok": False, "error": f"স্ট্রিম ত্রুটি: {str(exc)[:120]}"}), 502
-
-    except Exception as exc:
-        return jsonify({"ok": False, "error": f"সার্ভার স্ট্রিম এরর: {str(exc)[:150]}"}), 500
+        return jsonify({"ok": False, "error": f"স্ট্রিম সংযোগ ব্যর্থ: {str(exc)[:130]}"}), 502
 
 
 @app.post("/api/resolve")
@@ -365,7 +295,7 @@ def resolve_media():
     if not is_valid_url(target_url):
         return jsonify({
             "ok": False,
-            "error": "অনুগ্রহ করে একটি সঠিক http:// বা https:// লিংক দিন।",
+            "error": "অনুগ্রহ করে একটি সঠিক http:// বা https:// লিংক দিন।"
         }), 400
 
     attempts: list[str] = []
