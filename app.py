@@ -217,7 +217,7 @@ def try_yt_dlp(target_url: str, attempts: list[str]) -> tuple[str | None, str | 
         return None, None, None
 
 
-def stream_via_yt_dlp_file(source_url: str, filename: str):
+def stream_via_yt_dlp_file(source_url: str, filename: str, cdn_code: int | None = None):
     tmp_dir = tempfile.mkdtemp(prefix="dl_")
     out_template = os.path.join(tmp_dir, "video.%(ext)s")
     ydl_opts = build_ydl_opts(
@@ -238,7 +238,11 @@ def stream_via_yt_dlp_file(source_url: str, filename: str):
         files = [f for f in os.listdir(tmp_dir) if os.path.isfile(os.path.join(tmp_dir, f))]
         if not files:
             cleanup_dir(tmp_dir)
-            return jsonify({"ok": False, "error": "yt-dlp সার্ভার থেকে ফাইল নামাতে পারেনি"}), 502
+            code_txt = f" (CDN HTTP {cdn_code})" if cdn_code else ""
+            return jsonify({
+                "ok": False,
+                "error": f"মিডিয়া CDN সরাসরি স্ট্রিম দেয়নি{code_txt} এবং সার্ভার ফাইল ডাউনলোড করতে পারেনি।"
+            }), 502
 
         file_path = os.path.join(tmp_dir, files[0])
         file_size = os.path.getsize(file_path)
@@ -264,7 +268,11 @@ def stream_via_yt_dlp_file(source_url: str, filename: str):
         return Response(stream_with_context(generate()), status=200, headers=resp_headers)
     except Exception as exc:
         cleanup_dir(tmp_dir)
-        return jsonify({"ok": False, "error": f"yt-dlp ডাউনলোড ব্যর্থ: {str(exc)[:140]}"}), 502
+        code_txt = f" (CDN HTTP {cdn_code})" if cdn_code else ""
+        return jsonify({
+            "ok": False,
+            "error": f"সরাসরি CDN স্ট্রিম আটকে গেছে{code_txt}। সার্ভার ডাউনলোডও ব্যর্থ: {str(exc)[:110]}"
+        }), 502
 
 
 def build_proxy_download_url(
@@ -354,9 +362,8 @@ def stream_media():
         except Exception:
             pass
 
-        # CDN সরাসরি 403 দিলে সার্ভারের ভেতরে yt-dlp দিয়ে নামিয়ে স্ট্রিম করার চেষ্টা
         if is_valid_url(source_url):
-            return stream_via_yt_dlp_file(source_url, filename)
+            return stream_via_yt_dlp_file(source_url, filename, cdn_code=code)
 
         return jsonify({
             "ok": False,
